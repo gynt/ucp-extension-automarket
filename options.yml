@@ -2,24 +2,24 @@ meta:
   version: 1.0.0
 options:
   - url: automarket.ui.buySellSliders.scrollWheel.invert
-    header: "Invert scroll wheel to control the buy sell sliders in the Automarket UI"
-    text: "When inverted, scrolling away from you means increasing the value"
+    header: "Reverse the wheel on Automarket sliders"
+    text: "When enabled, scrolling up increases the threshold."
     hasHeader: true
     display: UCP2Switch
     category:
-      - Automarket
-      - UI
+      - '{{qol}}'
+      - '{{cat_economy_controls}}'
     contents:
       type: boolean
       value: false
   - url: automarket.logic.marketFee
-    header: "Market Fee percentage"
-    text: "If not zero, buy expenses go up by this percentage and sale income goes down with this percentage for goods traded with the Automarket."
+    header: "Automated trading fee (%)"
+    text: "Raises automated purchase costs and lowers automated sale income by this percentage."
     hasHeader: true
     display: UCP2Slider
     category:
-      - Automarket
-      - Market Fee
+      - '{{balance_changes}}'
+      - '{{cat_trade_economy}}'
     contents:
       min: 0
       max: 100

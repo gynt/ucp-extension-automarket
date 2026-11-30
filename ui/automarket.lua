@@ -4,62 +4,26 @@
 -- debug.sethook(function() local info=debug.getinfo(2); log(VERBOSE, string.format("[%s] %s: line %s: %s", info.what, info.short_src, info.currentline, info.name)) end, "l")
 
 local core = remote.interface.core
-local utils = remote.interface.utils
-
-local SETTINGS = {
-  ui = {
-    buySellSliders = {
-      scrollWheel = {
-        invert = false,
-      }
-    }
-  },
-  logic = {
-    marketFee = {
-      enabled = false,
-      value = 0,
-    }
-  }
-}
-
-remote.events.receive('automarket/config/update', function(key, obj)
-  log(DEBUG, string.format("received event: config/update"))
-  local effect = false
-  if obj then
-    if obj.ui then
-      if obj.ui.buySellSliders then
-        if obj.ui.buySellSliders.scrollWheel then
-          if obj.ui.buySellSliders.scrollWheel.invert ~= nil then
-            log(DEBUG, string.format("ui.buySellSliders.scrollWheel.invert: %s", obj.ui.buySellSliders.scrollWheel.invert))
-            SETTINGS.ui.buySellSliders.scrollWheel.invert = obj.ui.buySellSliders.scrollWheel.invert
-            effect = true
-          end
-        end
-      end
-    end
-    if obj.logic then
-      if obj.logic.marketFee then
-        if obj.logic.marketFee.enabled ~= nil then
-          log(DEBUG, string.format("logic.marketFee.enabled: %s", obj.logic.marketFee.enabled))
-          SETTINGS.logic.marketFee.enabled = obj.logic.marketFee.enabled
-          effect = true
-        end
-        if obj.logic.marketFee.sliderValue ~= nil then
-          log(DEBUG, string.format("logic.marketFee.value: %s", obj.logic.marketFee.sliderValue))
-          SETTINGS.logic.marketFee.value = obj.logic.marketFee.sliderValue
-          effect = true
-        end
-      end
-    end
-  end
-  if effect == false then 
-    log(WARNING, string.format("config/update had no effect: %s", json:encode(obj)))
-  end
+local ready, reason = pcall(function()
+  require("ucp/modules/automarket/common/addresses").getUI(core)
 end)
+if not ready then return {bindingError = tostring(reason)} end
 
 local market = require("ucp/modules/automarket/ui/market")
-local feeLogic = require("ucp/modules/automarket/ui/market/fees")
 local tradeable = require("ucp/modules/automarket/ui/market/tradeable")
+local trigger = require("ucp/modules/automarket/ui/trigger")
+
+local SETTINGS = {
+  ui = {buySellSliders = {scrollWheel = {invert = false}}},
+  fee = 0,
+}
+
+remote.events.receive('automarket/config/update', function(_, settings)
+  SETTINGS.ui.buySellSliders.scrollWheel.invert = settings.invertScrollWheel
+  SETTINGS.fee = settings.fee
+end)
+
+local processMarket = require("ucp/modules/automarket/ui/market/process")
 local tradeability = tradeable.tradeablility
 
 local common = require("ucp/modules/automarket/common")
@@ -113,7 +77,7 @@ log(DEBUG, string.format("pAutomarketDataArray: 0x%x", tonumber(pAutoMarketDataA
 local automarketDataArray = ffi.cast("AutoMarketData*", pAutoMarketDataArray)
 registerObject(automarketDataArray)
 local automarketData = automarketDataArray[0]
-automarketData.header.version = 1
+automarketData.header.version = 2
 local autoMarketPlayerDataStructs = automarketData.playerSettings
 local pAutoMarketData = tonumber(ffi.cast("unsigned long", automarketDataArray))
 
@@ -1074,7 +1038,7 @@ local menuItems = {
       slider = pSliderActionHandler,
     },
     menuItemRenderFunction = {
-      slider = pSliderRenderFunction, -- ffi.cast("void (__cdecl *)(int, int, int, int, bool)", core.AOBScan("56 33 F6 39 ? ? ? ? ? 89 ? ? ? ? ? 7E 2B"))
+      slider = pSliderRenderFunction,
     },
   },
   {
@@ -1133,7 +1097,7 @@ local menuItems = {
       slider = pSliderActionHandler,
     },
     menuItemRenderFunction = {
-      slider = pSliderRenderFunction, -- ffi.cast("void (__cdecl *)(int, int, int, int, bool)", core.AOBScan("56 33 F6 39 ? ? ? ? ? 89 ? ? ? ? ? 7E 2B"))
+      slider = pSliderRenderFunction,
     },
   },
   {
@@ -1192,7 +1156,7 @@ local menuItems = {
       slider = pSliderActionHandler,
     },
     menuItemRenderFunction = {
-      slider = pSliderRenderFunction, -- ffi.cast("void (__cdecl *)(int, int, int, int, bool)", core.AOBScan("56 33 F6 39 ? ? ? ? ? 89 ? ? ? ? ? 7E 2B"))
+      slider = pSliderRenderFunction,
     },
   },
 
@@ -1221,136 +1185,28 @@ ModalMenu:createModalMenu({
     
     game.Rendering.renderTextToScreenConst(textManager, "Save & Close", x + width - 150, y + height - 45 + 5 + 3, 0, 0xB8EEFB, 0x13, 0, 0)
 
-    local status, err = pcall(function()
-      local feeTxt = string.format("Market fee:   %d", 0) .. " %"
-      if SETTINGS.logic.marketFee.enabled == true then
-        feeTxt = string.format("Market fee:   %d", SETTINGS.logic.marketFee.value) .. " %"
-      end
-      
-      game.Rendering.renderTextToScreenConst(textManager, feeTxt, x + 30 + 5, y + height - 45 + 5 + 3, 0, 0xB8EEFB, 0x13, 0, 0)
-    end)
-    if status == false then log(ERROR, err) end
-    
+    local fee = SETTINGS.fee
+    local label = automarketData.marketFees[market.pPlayerID[0]] == fee and "Market fee:   %d %%" or "Fee after saving: %d %%"
+    game.Rendering.renderTextToScreenConst(textManager, string.format(label, fee),
+      x + 35, y + height - 37, 0, 0xB8EEFB, 0x13, 0, 0)
   end,
   menu = menu,
 })
 
 local callback = registerObject(function()
-  local status, err = pcall(function() 
-    for playerID=1,8 do
-      local isLordAlive = market.getAliveLordForPlayer(market.UnitsState, playerID) > 0
-      local hasMarket = market.marketBuildings[playerID][0] ~= 0
-      local am = autoMarketPlayerDataStructs[playerID]
-      local resources = market.playerResources[playerID]
-      
-      if isLordAlive and hasMarket and am.enabled then
-        -- selling
-        for _, good in ipairs(GOODS_DISPLAY_ORDER) do
-          local illegalSellValue = am.buyEnabled[good] and (am.sellValues[good] < am.buyValues[good])
-          if tradeability[good] == 1 and am.sellEnabled[good] then
-            if illegalSellValue == false then
-              local surplus = resources[good] - am.sellValues[good]
-              if surplus > 0 then
-                -- Calculate the gold the game would hand out
-                local gameReward = market.getSellPrice(market.GameState, playerID, good, surplus)
-                local reward = gameReward
-                local credit
-                local extraGold = false
-                local playerCredit = automarketData.playerCredit[playerID].credit
-                if SETTINGS.logic.marketFee.enabled == true and SETTINGS.logic.marketFee.value > 0 and SETTINGS.logic.marketFee.value <= 100 then
-                  reward, credit = feeLogic.calculateFeedReward(gameReward, SETTINGS.logic.marketFee.value)
-                  
-                  playerCredit = playerCredit + credit
-                  if playerCredit > 100 then
-                    extraGold = true
-
-                    playerCredit = playerCredit - 100
-                  end
-                  automarketData.playerCredit[playerID].credit = playerCredit
-                end
-                local oldGold = resources[0xF]
-                market.sellGoods(market.AICState, playerID, good, surplus)
-                -- game handed out too much gold
-                resources[0xF] = resources[0xF] - (gameReward - reward)
-                if extraGold == true then
-                  resources[0xF] = resources[0xF] + 1
-                end
-                local newGold = resources[0xF]
-                log(VERBOSE, string.format("sold goods: %s (amount: %s, raw reward: %s, feed reward: %s, old gold: %s, new gold: %s, credit: %s, credit payout: %s)", good, surplus, gameReward, reward, oldGold, newGold, playerCredit, extraGold))
-
-                -- imagine reward: 
-              end
-            else
-              log(WARNING, string.format("illegal sell value for good: %s (sell: %s, buy: %s)", good, am.sellValues[good], am.buyValues[good]))
-            end
-          end        
-        end
-
-        -- buying
-        for _, good in ipairs(GOODS_DISPLAY_ORDER) do
-          local availableGold = resources[0xF] - am.goldReserve
-          if availableGold < 0 then
-            break
-          end
-          local illegalBuyValue = am.sellEnabled[good] and (am.buyValues[good] > am.sellValues[good])
-          if tradeability[good] == 1 and am.buyEnabled[good] then
-            if illegalBuyValue == false then
-              local shortage = am.buyValues[good] - resources[good]
-              if shortage > 0 then
-                local gameCost = market.getBuyPrice(market.GameState, playerID, good, shortage)
-                local cost = gameCost
-                local credit
-                local extraGold = false
-                local playerCredit = automarketData.playerCredit[playerID].credit
-                if SETTINGS.logic.marketFee.enabled == true and SETTINGS.logic.marketFee.value > 0 and SETTINGS.logic.marketFee.value <= 100 then
-                  cost, credit = feeLogic.calculateFeedCost(gameCost, SETTINGS.logic.marketFee.value)
-                  playerCredit = playerCredit + credit
-                  if playerCredit > 100 then
-                    extraGold = true
-
-                    playerCredit = playerCredit - 100
-                  end   
-                  automarketData.playerCredit[playerID].credit = playerCredit
-                end
-
-                if availableGold > cost then
-                  local oldGold = resources[0xF]
-                  if market.buyGoods(market.AICState, playerID, good, shortage) then
-                    -- gameCost has been deducted, deduct remainder
-                    resources[0xF] = resources[0xF] - (cost - gameCost)
-                    if extraGold then
-                      resources[0xF] = resources[0xF] + 1
-                    end
-                    local newGold = resources[0xF]
-
-                    log(VERBOSE, string.format("bought goods: %s (amount: %s, cost: %s, feed cost: %s, old gold: %s, new gold: %s, credit: %s, credit payout: %s)", good, shortage, gameCost, cost, oldGold, newGold, playerCredit, extraGold))
-                  else
-                    log(WARNING, string.format("failed to buy goods: %s (amount: %s, gold: %s)", good, shortage, cost))
-                  end
-                else
-                  log(WARNING, string.format("failed to buy goods (not enough gold): %s (amount: %s, gold: %s, available: %s)", good, shortage, cost, availableGold))
-                end
-              end
-            else
-              log(WARNING, string.format("failed to buy goods (illegal buy value): %s (buy: %s, sell: %s)", good, am.buyValues[good], am.sellValues[good]))
-            end
-          end
-        end
-      end
-    end
-  end)
+  local status, err = pcall(processMarket, automarketData, market, GOODS_DISPLAY_ORDER, tradeability)
   if not status then log(ERROR, string.format("error: %s", err)) end
 end)
 
 local pCallback = registerObject(ffi.cast("void (__cdecl *)()", callback))
-
-local trigger = require("ucp/modules/automarket/ui/trigger")
 
 trigger.setAutomarketDataPointer(automarketDataArray)
 trigger.setControllingPlayerPoint(market.pPlayerID)
 
 return {
   pAutoMarketData = pAutoMarketData,
+  stockpile = trigger.stockpile,
+  pPlayerID = tonumber(ffi.cast("unsigned long", market.pPlayerID)),
   pCallback = tonumber(ffi.cast("unsigned long", pCallback)),
   triggerItem = trigger.triggerItem,
   renderAndHandleInOne = trigger.renderAndHandleInOne,

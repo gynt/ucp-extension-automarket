@@ -5,10 +5,17 @@ local ffi = modules.cffi:cffi()
 local automarket = {}
 
 local common = require("common")
-local addresses = require("common.addresses")
+local feeConfig = require("common.fees")
+local savedata = require("common.savedata")
+local configuredFee = 0
+local native = require("common.addresses")
+local addresses
 common.loadHeaders()
 local autoMarketPlayerDataSize = common.sizes["AutoMarketPlayerData"]
-local autoMarketPlayerCreditSize = common.sizes["AutoMarketPlayerCredit"]
+-- Four bytes for the player ID, settings, then four bytes for the fee.
+-- protocol adds its own four-byte discriminator to this body.
+local commitParameterSize = 4 + autoMarketPlayerDataSize + 4
+assert(4 + commitParameterSize <= 1260, "Automarket settings exceed the lockstep payload limit")
 local autoMarketDataSize = common.sizes["AutoMarketData"]
 local autoMarketDataHeaderSize = common.sizes["AutoMarketDataHeader"]
 
@@ -32,6 +39,7 @@ local automarketProtocolHandler = {
     meta.parameters:serializeInteger(getControllingPlayerID())
     -- 0th element is the UI state
     meta.parameters:serializeBytes(core.readBytes(pAutomarketPlayerSettings + 0, autoMarketPlayerDataSize))
+    meta.parameters:serializeInteger(configuredFee)
   end,
   scheduleAfterReceive = function(self, meta)
     
@@ -40,13 +48,20 @@ local automarketProtocolHandler = {
     local playerID = meta.parameters:deserializeInteger()
     local realPlayer = getInvoker()
 
-    if playerID ~= realPlayer then
+    if realPlayer < 1 or realPlayer > 8 or playerID ~= realPlayer then
       log(WARNING, string.format("player %s may be cheating by trying to set the automarket of player %s", realPlayer, playerID))
+      return
     end
 
     local data = meta.parameters:deserializeBytes(autoMarketPlayerDataSize)
+    local fee = meta.parameters:deserializeInteger()
+    if not feeConfig.isValid(fee) then
+      log(WARNING, "ignoring automarket settings with an invalid market fee")
+      return
+    end
     log(VERBOSE, string.format("executing automarket protocol for comitting data for player: %s", realPlayer))
     core.writeBytes(pAutomarketPlayerSettings + (realPlayer * autoMarketPlayerDataSize), data)
+    automarketData.marketFees[realPlayer] = fee
 
     if realPlayer == getControllingPlayerID() then 
       -- If this data is for us, also update UI slot
@@ -60,7 +75,8 @@ local automarketInterface = {
     ---@type Module_UI
     local ui = modules.ui
     self.automarket = ui:createMenuFromFile("ucp/modules/automarket/ui/automarket.lua", true, true)
-    if type(self.automarket) == "number" then error("automarket failed to load") end
+    if type(self.automarket) ~= "table" then error("menu failed to load", 0) end
+    if self.automarket.bindingError then error(self.automarket.bindingError, 0) end
     -- unnecessary cast?
     -- self.automarket.triggerItem.menuItemRenderFunction.simple = ffi.cast("void (__cdecl *)(int)", self.automarket.triggerItem.menuItemRenderFunction.simple)
     -- self.automarket.triggerItem.menuItemActionHandler.simple = ffi.cast("void (__cdecl *)(int)", self.automarket.triggerItem.menuItemActionHandler.simple)
@@ -83,16 +99,36 @@ local automarketInterface = {
 }
 
 function automarket:enable(config)
+  configuredFee = feeConfig.fromConfig(config)
+  local settings = type(config) == "table" and config.ui
+  local sliders = type(settings) == "table" and settings.buySellSliders
+  local wheel = type(sliders) == "table" and sliders.scrollWheel
+  local invert = type(wheel) == "table" and wheel.invert
+  if invert ~= nil and type(invert) ~= "boolean" then
+    log(ERROR, "Automarket scroll-wheel inversion must be a boolean")
+  end
+
+  local automarketUI = automarketInterface
+  local ready, reason = pcall(function()
+    addresses = native.resolve(core)
+    automarketUI:initialize()
+    addresses.pPlayerID = assert(automarketUI.automarket.pPlayerID, "controlling player binding unavailable")
+    addresses.stockpile = assert(automarketUI.automarket.stockpile, "stockpile menu binding unavailable")
+  end)
+  if not ready then
+    log(ERROR, "Automarket is off: " .. tostring(reason))
+    return
+  end
+
+  modules.ui:sendEvent("automarket/config/update", {fee = configuredFee, invertScrollWheel = invert == true})
+
+  local visuals, displaySite, ownerOffset = pcall(native.resolveVisuals, core)
+  if not visuals then log(ERROR, "Automarket marketplace indicator is off: " .. tostring(displaySite)) end
 
   ---@type protocol
   local p = modules.protocol
-  automarketProtocolNumber, automarketProtocolKey = p:registerCustomProtocol('automarket', 'commitSingle', 'LOCKSTEP', 4 + autoMarketDataSize, automarketProtocolHandler)
+  automarketProtocolNumber, automarketProtocolKey = p:registerCustomProtocol('automarket', 'commitSingle', 'LOCKSTEP', commitParameterSize, automarketProtocolHandler)
 
-  local automarketUI = automarketInterface
-  automarketUI:initialize()
-  ---@type Module_UI
-  local ui = modules.ui
-  ui:sendEvent("automarket/config/update", config)
   automarketUI:setCallbacks({
     setPointer = function(pointer)
       self.automarketData = ffi.cast("AutoMarketData *", pointer)
@@ -125,15 +161,14 @@ function automarket:enable(config)
         pWeekChanged = addresses.pWeekChanged,
         callback = pointer,
       })
-      -- 0045b4c0
-      local detourTarget = core.AOBScan("BF 01 00 00 00 8D B1 ? ? ? ? BD D0 07 00 00")
+      local detourTarget = addresses.marketTick
       log(VERBOSE, string.format("allocateMarketProcess: inserting code at 0x%X pointing to 0x%X", detourTarget, pointer))
       core.insertCode(detourTarget, 5, {asm}, nil, "after")
 
     end,
   })
 
-  hooks.registerHookCallback('afterInit', function()
+  local function installMenuHooks()
     log(VERBOSE, "setting trigger item")
     local menu = modules.ui:access().api.ui.Menu:fromID(0x10)
     -- log(VERBOSE, "loading ui access")
@@ -180,7 +215,7 @@ function automarket:enable(config)
 
 
     -- TODO: write the trigger item callback logic
-    local hookLocationStockpile, hookSizeStockpile = core.AOBScan("51 8B ? ? ? ? ? A1 ? ? ? ? 53 55 56 57 33 FF 57 57 6A 10 57 8D 91 00 02 00 00"), 7
+    local hookLocationStockpile, hookSizeStockpile = addresses.stockpile, 7
     core.insertCode(hookLocationStockpile, hookSizeStockpile, {
       core.AssemblyLambda([[
         call f
@@ -189,7 +224,7 @@ function automarket:enable(config)
       })
     }, nil, "after")
 
-    local hookLocationArmory, hookSizeArmory = core.AOBScan("51 8B ? ? ? ? ? A1 ? ? ? ? 53 55 56 57 33 FF 57 57 6A 10 57 57"), 7
+    local hookLocationArmory, hookSizeArmory = addresses.armory, 7
     core.insertCode(hookLocationArmory, hookSizeArmory, {
       core.AssemblyLambda([[
         call f
@@ -198,6 +233,7 @@ function automarket:enable(config)
       })
     }, nil, "after")
 
+    if not visuals then return end
     local rawPEnabledArray = core.allocate(4 * 9, true)
     local pEnabledArray = ffi.cast("bool **", rawPEnabledArray)
     local s = pAutomarketData + common.sizes["AutoMarketDataHeader"]
@@ -207,9 +243,7 @@ function automarket:enable(config)
     end
 
     --- improved visuals of the marketplace
-    local p = core.AOBScan("83 ? ? ? ? ? ? 66 ? ? ? ? ? ? BF 01 00 00 00")
-    local _, ownerOffset = utils.AOBExtract("0F ? ? I(? ? ? ?) 8B 5C 24 34 8B ? ? ? ? ? ?")
-    core.insertCode(p, 7, {
+    core.insertCode(displaySite, 7, {
       core.AssemblyLambda([[
         mov ECX, ESI
         add ECX, ownerOffset
@@ -221,6 +255,10 @@ function automarket:enable(config)
         ownerOffset = ownerOffset,
       })
     }, nil, "before")
+  end
+  hooks.registerHookCallback('afterInit', function()
+    local ok, err = pcall(installMenuHooks)
+    if not ok then log(ERROR, "Automarket menu integration failed: " .. tostring(err)) end
   end)
 
   local mapdatapath = "automarketplayerdata.bin"
@@ -247,60 +285,15 @@ function automarket:enable(config)
 
     ---@param handle ReadHandle
     deserialize = function(self, handle)
-      local success = false
-      
-      if handle:exists(mapdatapath) == true then
-        local data = handle:get(mapdatapath)
-        log(VERBOSE, string.format("size of the data: %d", data:len()))
-        
-        if data:len() > autoMarketDataSize then
-          log(WARNING, string.format("Could not load automarket data, is it from a future version?"))
-          success = false
-        elseif data:len() < autoMarketDataSize then
-          log(WARNING, string.format("The loaded data may be compatible but a converter isnt implemented"))
-          if data:len() >= 4 then
-            log(WARNING, string.format("expected version %d but received version %s", automarketData.header.version, string.unpack("<i", data:sub(1, 4))))
-          end
-          success = false
-        else
-          local expectedVersion = automarketData.header.version
-          local receivedVersion = string.unpack("<i", data:sub(1, 4))
-          log(INFO, string.format("expected version %d and received version %s", automarketData.header.version, receivedVersion))
-
-          if expectedVersion == receivedVersion then
-            success = true
-          end
-        end
-
-        if success then
-          log(VERBOSE, string.format("writing automarket data from map file (length: %d) to %X", data:len(), pAutomarketData))
-          
-          -- This nonsense is here due to a bug in RPS (or UCP?) with core.writeString
-          local bytes = table.pack(string.byte(data, 1, -1))
-          -- local chunkSize = 32
-          -- for i=1,(data:len() - chunkSize), chunkSize do
-          --   local bs = table.pack(string.byte(data, i, i + chunkSize - 1))
-          --   for _, b in ipairs(bs) do
-          --     table.insert(bytes, b)
-          --   end
-          -- end
-
-          log(VERBOSE, string.format("bytes data size: %d", #bytes))
-          
-          local v = automarketData.header.version
-          core.writeBytes(pAutomarketData, bytes)
-          automarketData.header.version = v
-        end
-      else
-        
-        success = false
+      local bytes = {}
+      if handle:exists(mapdatapath) then
+        local contents = handle:get(mapdatapath)
+        for i = 1, #contents do bytes[i] = string.byte(contents, i) end
       end
-
-      if success  == false then
-        -- reset the info
-        log(VERBOSE, string.format("resetting automarket data to 0"))
-        ffi.fill(ffi.cast("void *", pAutomarketData + autoMarketDataHeaderSize), autoMarketDataSize - autoMarketDataHeaderSize, 0)
-      end
+      local restored = savedata.restore(automarketData, bytes, common,
+        function(data) core.writeBytes(pAutomarketData, data) end,
+        function(offset, size) core.setMemory(pAutomarketData + offset, 0, size) end)
+      if not restored then log(WARNING, "no compatible automarket save data; settings reset") end
 
     end
   }

@@ -1,10 +1,10 @@
 name: automarket
 display-name: "Auto market (BETA)"
 type: module
-version: 1.0.0
-author: gynt
+version: 1.1.1
+author: gynt & Krarilotus
 dependencies:
-  framework: ">= 3.0.7"
+  framework: ">= 3.0.8"
   frontend: ">=1.0.12"
   ui: "^1.0.0"
   protocol: "^1.0.0"
